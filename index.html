@@ -1,0 +1,1413 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>外注依頼リスト</title>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script>
+    // ⚠️ 真っ白対策：Babel 8 以降は JSX を「import 方式(automatic runtime)」で変換し、
+    //    ブラウザで直接実行できない import 文を生成してしまう（画面が真っ白になる原因）。
+    //    そこで従来方式(classic runtime = React.createElement)で変換するプリセットを登録し、
+    //    下の <script type="text/babel" data-presets="classic-react"> で必ずこれを使わせる。
+    Babel.registerPreset('classic-react', {
+      presets: [[Babel.availablePresets['react'], { runtime: 'classic' }]]
+    });
+  </script>
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Serif+JP:wght@400;600;700&display=swap" rel="stylesheet">
+  <style>* { margin: 0; padding: 0; box-sizing: border-box; }</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel" data-presets="classic-react">
+const { useState, useEffect, useRef, useMemo } = React;
+
+// ============================================================
+// FIREBASE CONFIG（IERと同じプロジェクトを使用・コレクション名は別）
+// ============================================================
+const FIREBASE_CONFIG = {
+  apiKey:            "AIzaSyAJmNm7RjaBhe8AAUfGqjL7RS37MLmEBII",
+  authDomain:        "invoice-app-544b6.firebaseapp.com",
+  projectId:         "invoice-app-544b6",
+  storageBucket:     "invoice-app-544b6.firebasestorage.app",
+  messagingSenderId: "245544696406",
+  appId:             "1:245544696406:web:a08ba67808c73762eb19f7",
+};
+
+// Firebase SDK を動的ロード（CDN）
+const loadFirebase = (() => {
+  let promise = null;
+  return () => {
+    if (promise) return promise;
+    promise = new Promise((resolve, reject) => {
+      const load = (s) => new Promise((res, rej) => {
+        const el = document.createElement("script");
+        el.src = s; el.onload = res; el.onerror = rej;
+        document.head.appendChild(el);
+      });
+      Promise.all([
+        load("https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"),
+        load("https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore-compat.js"),
+      ]).then(() => {
+        window.firebase.initializeApp(FIREBASE_CONFIG);
+        resolve(window.firebase.firestore());
+      }).catch(reject);
+    });
+    return promise;
+  };
+})();
+
+const COLL = { records: "out_records", masters: "out_masters", prices: "out_prices" };
+
+// Firestore は undefined を保存できないため、保存前に取り除く（null は残す）
+function stripUndefined(value) {
+  if (Array.isArray(value)) return value.map(stripUndefined);
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const k in value) {
+      if (value[k] === undefined) continue;
+      out[k] = stripUndefined(value[k]);
+    }
+    return out;
+  }
+  return value;
+}
+// orderBy は使わず全件取得→アプリ側で並べ替え（欠落ドキュメント取りこぼし防止）
+function sortByCreatedDesc(arr) {
+  return arr.slice().sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+}
+async function fbSaveRecord(db, rec) {
+  const { _fbId, ...data } = rec;
+  if (!rec.id) throw new Error("id未設定のため保存できません");
+  await db.collection(COLL.records).doc(String(rec.id)).set(stripUndefined(data));
+}
+async function fbDeleteRecord(db, id) {
+  await db.collection(COLL.records).doc(String(id)).delete();
+}
+function fbSubscribeRecords(db, onChange, onError) {
+  return db.collection(COLL.records).onSnapshot(
+    snap => onChange(sortByCreatedDesc(snap.docs.map(d => ({ ...d.data(), _fbId: d.id })))),
+    err => { console.error("Firestore購読エラー:", err); if (onError) onError(err); }
+  );
+}
+async function fbSavePrice(db, item) {
+  const { _fbId, ...data } = item;
+  if (!item.id) throw new Error("id未設定のため保存できません");
+  await db.collection(COLL.prices).doc(String(item.id)).set(stripUndefined(data));
+}
+async function fbDeletePrice(db, id) {
+  await db.collection(COLL.prices).doc(String(id)).delete();
+}
+function fbSubscribePrices(db, onChange, onError) {
+  return db.collection(COLL.prices).onSnapshot(
+    snap => onChange(sortByCreatedDesc(snap.docs.map(d => ({ ...d.data(), _fbId: d.id })))),
+    err => { console.error("Firestore購読エラー(料金表):", err); if (onError) onError(err); }
+  );
+}
+async function fbGetMasters(db) {
+  const snap = await db.collection(COLL.masters).get();
+  const result = {};
+  snap.forEach(d => { result[d.id] = d.data().value; });
+  return result;
+}
+async function fbPushMasters(db, masters) {
+  for (const key of Object.keys(masters)) {
+    await db.collection(COLL.masters).doc(key).set({ value: stripUndefined(masters[key]) });
+  }
+}
+
+// ============================================================
+// ローカル保存
+// ============================================================
+const KEYS = { records: "out_records1", masters: "out_masters1", prices: "out_prices1" };
+const persist = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} };
+const loadLS  = (k, fallback) => {
+  try { const s = localStorage.getItem(k); return s ? JSON.parse(s) : fallback; } catch (e) { return fallback; }
+};
+
+const genId = () => Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+
+// ============================================================
+// データ定義
+// ============================================================
+const DEFAULT_MASTERS = {
+  stores: [], products: [], sales: [], referrals: [], beautyStaff: [], photoStaff: [],
+  company: { name: "", postal: "", address: "", tel: "", fax: "", email: "" },
+};
+
+const EMPTY_REC = {
+  useDate: "", store: "", product: "", client1: "", client2: "", sales: "", place: "", referral: "",
+  bStaff: "", bPlanDate: "", bPlanAmount: "", bPaidDate: "",
+  pStaff: "", pPlanDate: "", pPlanAmount: "", pPaidDate: "",
+};
+
+// 編集履歴の表示用ラベル
+const FIELD_LABELS = {
+  useDate: "使用日", store: "店舗", product: "商品名", client1: "契約者名（第一）", client2: "契約者名（第二）",
+  sales: "営業担当", place: "使用場所", referral: "紹介口",
+  bStaff: "美容担当", bPlanDate: "美容支払予定日", bPlanAmount: "美容予定請求額", bPaidDate: "美容支払日",
+  pStaff: "写真担当", pPlanDate: "写真支払予定日", pPlanAmount: "写真予定支払額", pPaidDate: "写真支払日",
+};
+
+// 料金表の変更履歴の表示用ラベル
+const PRICE_LABELS = { name: "項目名", category: "区分", plan: "プラン", amount: "金額", note: "備考" };
+const PRICE_CATEGORIES = ["美容", "写真", "衣裳", "その他"];
+
+const fmtYen = (n) => (n === "" || n == null) ? "" : "¥" + Number(n).toLocaleString("ja-JP");
+const fmtD   = (s) => s ? String(s).replace(/-/g, "/") : "";
+const fmtJP  = (s) => { if (!s) return "—"; const p = String(s).split("-"); return p.length === 3 ? `${p[0]}年${Number(p[1])}月${Number(p[2])}日` : s; };
+const clientName = (r) => (r.client1 || "") + (r.client2 ? "・" + r.client2 : "");
+const todayStr = () => {
+  const d = new Date();
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+};
+
+// 支払状況： none=外注なし / paid=すべて支払済 / unpaid=未払いあり
+function recStatus(r) {
+  const roles = ["b", "p"].filter(k => r[k + "Staff"]);
+  if (roles.length === 0) return "none";
+  return roles.every(k => r[k + "PaidDate"]) ? "paid" : "unpaid";
+}
+
+// 変更前後の差分を取る（編集履歴用）
+function diffRecord(oldR, newR) {
+  const changes = [];
+  for (const k of Object.keys(FIELD_LABELS)) {
+    const a = String(oldR[k] ?? ""), b = String(newR[k] ?? "");
+    if (a !== b) changes.push({ label: FIELD_LABELS[k], from: a, to: b });
+  }
+  return changes;
+}
+
+// ============================================================
+// 請求依頼書 印刷用HTML（IERの請求書レイアウトを踏襲）
+// ============================================================
+function buildRequestHTML({ kindLabel, staffName, rows, company, issueDate, periodFrom, periodTo, note }) {
+  const accent = "#2e4a62";   // 紺（このアプリのテーマ色）
+  const gold   = "#c8a96e";
+  const total  = rows.reduce((s, r) => s + Number(r.amount || 0), 0);
+
+  const allRows = rows.slice();
+  while (allRows.length < 8) allRows.push(null);
+
+  const itemRows = allRows.map((r, i) => {
+    const bg = i % 2 === 0 ? "#fff" : "#f2f5f8";
+    if (!r) return `<tr style="background:${bg};">
+      <td style="padding:7px 10px;border-bottom:1px solid #dde4ea;height:30px;"></td>
+      <td style="padding:7px 10px;border-bottom:1px solid #dde4ea;"></td>
+      <td style="padding:7px 10px;border-bottom:1px solid #dde4ea;"></td>
+      <td style="padding:7px 10px;border-bottom:1px solid #dde4ea;"></td>
+    </tr>`;
+    return `<tr style="background:${bg};">
+      <td style="padding:7px 10px;border-bottom:1px solid #dde4ea;height:30px;">${fmtD(r.useDate)}</td>
+      <td style="padding:7px 10px;border-bottom:1px solid #dde4ea;">${r.product || ""}</td>
+      <td style="padding:7px 10px;border-bottom:1px solid #dde4ea;">${r.client || ""}</td>
+      <td style="padding:7px 10px;border-bottom:1px solid #dde4ea;text-align:right;font-weight:600;">¥ ${Number(r.amount || 0).toLocaleString("ja-JP")}</td>
+    </tr>`;
+  }).join("");
+
+  return `<!DOCTYPE html>
+<html lang="ja"><head><meta charset="UTF-8">
+<title>請求依頼書 ${staffName}</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Noto+Serif+JP:wght@400;600;700&display=swap');
+  *{box-sizing:border-box;margin:0;padding:0;}
+  html,body{width:210mm;min-height:297mm;}
+  body{font-family:'Noto Serif JP',Georgia,serif;color:#1a1208;background:#fff;padding:14mm 16mm 12mm 16mm;font-size:11pt;}
+  @page{size:A4 portrait;margin:0;}
+  @media print{html,body{width:210mm;min-height:297mm;}}
+</style></head><body>
+<div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:10px;">
+  <div>
+    <div style="display:flex;align-items:baseline;gap:12px;margin-bottom:6px;">
+      <h1 style="font-size:1.8rem;font-weight:700;letter-spacing:0.12em;color:${accent};margin:0;">請求依頼書</h1>
+      <span style="background:${accent};color:${gold};font-size:0.6rem;font-weight:700;letter-spacing:0.12em;padding:2px 10px;border-radius:2px;">BILLING REQUEST</span>
+    </div>
+    <table style="font-size:0.8rem;border-collapse:collapse;margin-top:4px;">
+      <tr>
+        <td style="color:#555;padding-right:8px;padding-bottom:5px;">発行日</td>
+        <td style="font-weight:700;color:#111;padding-right:24px;padding-bottom:5px;">${fmtJP(issueDate)}</td>
+        <td style="color:#555;padding-right:8px;padding-bottom:5px;">区分</td>
+        <td style="font-weight:700;color:${accent};padding-bottom:5px;">${kindLabel}</td>
+      </tr>
+      ${(periodFrom || periodTo) ? `<tr>
+        <td style="color:#555;padding-right:8px;">発行期間</td>
+        <td colspan="3" style="font-weight:700;color:#111;">${fmtJP(periodFrom)} 〜 ${fmtJP(periodTo)}</td>
+      </tr>` : ""}
+    </table>
+  </div>
+  <div style="text-align:right;font-size:0.75rem;line-height:1.9;color:#222;">
+    <div style="font-weight:700;font-size:0.95rem;color:#1a1208;margin-bottom:2px;">${company.name || ""}</div>
+    <div>${company.postal || ""}　${company.address || ""}</div>
+    <div>${company.tel ? "TEL: " + company.tel : ""}${company.fax ? "　FAX: " + company.fax : ""}</div>
+    <div>${company.email || ""}</div>
+  </div>
+</div>
+<div style="height:2px;background:linear-gradient(to right,${accent},${gold},#f5f0eb);margin-bottom:12px;"></div>
+<div style="margin-bottom:12px;">
+  <div style="font-size:1.05rem;font-weight:700;border-bottom:2px solid ${gold};padding-bottom:3px;margin-bottom:6px;display:inline-block;">${staffName || "　"}　様</div>
+  <div style="font-size:0.85rem;color:#333;">下記の内容につきまして、ご請求書の発行をお願いいたします。</div>
+</div>
+<table style="width:100%;border-collapse:collapse;font-size:0.88rem;margin-bottom:8px;">
+  <thead><tr>
+    <th style="background:${accent};color:#fff;padding:7px 10px;text-align:left;width:17%;font-weight:700;">ご使用日</th>
+    <th style="background:${accent};color:#fff;padding:7px 10px;text-align:left;width:30%;font-weight:700;">商品名</th>
+    <th style="background:${accent};color:#fff;padding:7px 10px;text-align:left;width:31%;font-weight:700;">ご契約者</th>
+    <th style="background:${accent};color:#fff;padding:7px 10px;text-align:right;width:22%;font-weight:700;">ご請求依頼金額</th>
+  </tr></thead>
+  <tbody>${itemRows}</tbody>
+</table>
+<div style="display:flex;justify-content:flex-end;margin-bottom:14px;">
+  <table style="font-size:0.9rem;border-collapse:collapse;min-width:280px;"><tbody>
+    <tr style="background:${accent};">
+      <td style="padding:8px 20px 8px 12px;font-weight:700;font-size:0.92rem;color:#fff;">ご請求依頼金額 合計</td>
+      <td style="padding:8px 12px;text-align:right;font-weight:700;font-size:1.05rem;color:#fff;">¥ ${total.toLocaleString("ja-JP")}</td>
+    </tr>
+  </tbody></table>
+</div>
+<div>
+  <div style="font-size:0.8rem;font-weight:700;letter-spacing:0.08em;color:${accent};border-left:3px solid ${gold};padding-left:8px;margin-bottom:5px;">備考</div>
+  <div style="border:1px solid #c8b88a;border-radius:2px;padding:8px 12px;min-height:60px;font-size:0.82rem;white-space:pre-wrap;">${note || ""}</div>
+</div>
+</body></html>`;
+}
+
+// ============================================================
+// スタイル
+// ============================================================
+const ACCENT = "#2e4a62", GOLD = "#c8a96e", INK = "#1a1208", BG = "#f5f0eb";
+const S = {
+  app:   { fontFamily: "'Noto Serif JP', Georgia, serif", background: BG, minHeight: "100vh", color: INK },
+  header:{ background: INK, color: "#fff", padding: "12px 22px", display: "flex", alignItems: "center", gap: 16, flexWrap: "wrap" },
+  logo:  { fontSize: "1.15rem", fontWeight: 700, letterSpacing: "0.15em", color: GOLD },
+  navBtn:(active) => ({
+    background: active ? GOLD : "transparent", color: active ? INK : "#eee",
+    border: "1px solid " + (active ? GOLD : "#666"), borderRadius: 4, padding: "7px 16px",
+    cursor: "pointer", fontFamily: "inherit", fontSize: "0.88rem", fontWeight: 700, letterSpacing: "0.05em",
+  }),
+  main:  { padding: "18px 22px 40px" },
+  card:  { background: "#fff", borderRadius: 6, border: "1px solid #e0d8cc", padding: 18, marginBottom: 16 },
+  sectionTitle: { fontSize: "0.95rem", fontWeight: 700, color: ACCENT, borderLeft: "4px solid " + GOLD, paddingLeft: 10, marginBottom: 12, letterSpacing: "0.06em" },
+  label: { display: "block", fontSize: "0.75rem", fontWeight: 700, color: "#555", marginBottom: 3, letterSpacing: "0.05em" },
+  input: { width: "100%", padding: "7px 9px", border: "1px solid #c9bfae", borderRadius: 4, fontFamily: "inherit", fontSize: "0.9rem", background: "#fff", color: INK },
+  btn:   (bg, fg) => ({ background: bg, color: fg || "#fff", border: "none", borderRadius: 4, padding: "8px 18px", cursor: "pointer", fontFamily: "inherit", fontSize: "0.88rem", fontWeight: 700, letterSpacing: "0.05em" }),
+  smBtn: (bg, fg) => ({ background: bg, color: fg || "#fff", border: "none", borderRadius: 3, padding: "4px 9px", cursor: "pointer", fontFamily: "inherit", fontSize: "0.75rem", fontWeight: 700, whiteSpace: "nowrap" }),
+  th:    { background: ACCENT, color: "#fff", padding: "8px 8px", fontSize: "0.75rem", fontWeight: 700, whiteSpace: "nowrap", cursor: "pointer", userSelect: "none", position: "sticky", top: 0, zIndex: 1, borderRight: "1px solid #48627e" },
+  td:    { padding: "7px 8px", fontSize: "0.82rem", borderBottom: "1px solid #e8e2d6", whiteSpace: "nowrap" },
+  chip:  (bg, fg) => ({ display: "inline-block", background: bg, color: fg, borderRadius: 3, padding: "2px 8px", fontSize: "0.72rem", fontWeight: 700 }),
+  overlay:{ position: "fixed", inset: 0, background: "rgba(20,15,5,0.55)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 100, padding: 16 },
+  modal: { background: "#fff", borderRadius: 8, maxWidth: 980, width: "100%", maxHeight: "92vh", overflow: "auto", padding: 22, boxShadow: "0 12px 40px rgba(0,0,0,0.35)" },
+};
+
+// ============================================================
+// 小物コンポーネント
+// ============================================================
+// マスターから選ぶセレクト（＋ボタンでその場で追加できる）
+function Sel({ value, onChange, options, onAdd, allowEmpty = true, emptyLabel = "（選択なし）" }) {
+  return (
+    <div style={{ display: "flex", gap: 4 }}>
+      <select style={{ ...S.input, flex: 1 }} value={value} onChange={e => onChange(e.target.value)}>
+        {allowEmpty && <option value="">{emptyLabel}</option>}
+        {(options || []).map(o => <option key={o} value={o}>{o}</option>)}
+        {value && !(options || []).includes(value) && <option value={value}>{value}</option>}
+      </select>
+      {onAdd && (
+        <button type="button" title="マスターに追加" style={S.smBtn("#6b5b3e")}
+          onClick={() => { const v = window.prompt("マスターに追加する名前を入力してください"); if (v && v.trim()) onAdd(v.trim()); }}>＋</button>
+      )}
+    </div>
+  );
+}
+
+function Field({ label, required, children }) {
+  return (
+    <div>
+      <label style={S.label}>{label}{required && <span style={{ color: "#c0392b" }}> ＊</span>}</label>
+      {children}
+    </div>
+  );
+}
+
+// ============================================================
+// 入力・編集パネル
+// ============================================================
+function EditPanel({ initial, masters, onSave, onCancel, onAddMaster }) {
+  const [f, setF] = useState({ ...EMPTY_REC, ...(initial || {}) });
+  const set = (k) => (v) => setF(prev => ({ ...prev, [k]: v }));
+  const setE = (k) => (e) => setF(prev => ({ ...prev, [k]: e.target.value }));
+  const isEdit = !!(initial && initial.id);
+
+  const trySave = () => {
+    const missing = [];
+    if (!f.useDate)  missing.push("使用日");
+    if (!f.product)  missing.push("商品名");
+    if (!f.client1)  missing.push("契約者名（第一）");
+    if (!f.sales)    missing.push("営業担当");
+    if (!f.referral) missing.push("紹介口");
+    if (missing.length) { alert("必須項目が未入力です：\n・" + missing.join("\n・")); return; }
+    const rec = { ...f };
+    // 担当が選択されていない場合、関連項目は空にする
+    if (!rec.bStaff) { rec.bPlanDate = ""; rec.bPlanAmount = ""; rec.bPaidDate = ""; }
+    if (!rec.pStaff) { rec.pPlanDate = ""; rec.pPlanAmount = ""; rec.pPaidDate = ""; }
+    onSave(rec);
+  };
+
+  const grid3 = { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 12, marginBottom: 14 };
+  const subCard = (on) => ({ border: "1px solid " + (on ? GOLD : "#ddd"), borderRadius: 6, padding: 14, background: on ? "#fdfaf4" : "#fafafa", marginBottom: 14 });
+
+  return (
+    <div style={S.overlay} onClick={onCancel}>
+      <div style={S.modal} onClick={e => e.stopPropagation()}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
+          <div style={{ fontSize: "1.05rem", fontWeight: 700, color: ACCENT }}>{isEdit ? "✏️ 案件の編集" : "＋ 新規入力"}</div>
+          <button style={S.smBtn("#999")} onClick={onCancel}>✕ 閉じる</button>
+        </div>
+
+        <div style={S.sectionTitle}>基本情報</div>
+        <div style={grid3}>
+          <Field label="使用日" required><input type="date" style={S.input} value={f.useDate} onChange={setE("useDate")} /></Field>
+          <Field label="店舗"><Sel value={f.store} onChange={set("store")} options={masters.stores} onAdd={v => { onAddMaster("stores", v); set("store")(v); }} /></Field>
+          <Field label="商品名" required><Sel value={f.product} onChange={set("product")} options={masters.products} onAdd={v => { onAddMaster("products", v); set("product")(v); }} allowEmpty={true} emptyLabel="（選択してください）" /></Field>
+          <Field label="契約者名（第一）" required><input style={S.input} value={f.client1} onChange={setE("client1")} placeholder="例）山田 太郎" /></Field>
+          <Field label="契約者名（第二）"><input style={S.input} value={f.client2} onChange={setE("client2")} placeholder="例）佐藤 花子" /></Field>
+          <Field label="営業担当" required><Sel value={f.sales} onChange={set("sales")} options={masters.sales} onAdd={v => { onAddMaster("sales", v); set("sales")(v); }} allowEmpty={true} emptyLabel="（選択してください）" /></Field>
+          <Field label="使用場所"><input style={S.input} value={f.place} onChange={setE("place")} placeholder="例）○○ホテル" /></Field>
+          <Field label="紹介口" required><Sel value={f.referral} onChange={set("referral")} options={masters.referrals} onAdd={v => { onAddMaster("referrals", v); set("referral")(v); }} allowEmpty={true} emptyLabel="（選択してください）" /></Field>
+        </div>
+
+        <div style={S.sectionTitle}>美容（外注する場合のみ担当を選択）</div>
+        <div style={subCard(!!f.bStaff)}>
+          <div style={grid3}>
+            <Field label="美容担当"><Sel value={f.bStaff} onChange={set("bStaff")} options={masters.beautyStaff} onAdd={v => { onAddMaster("beautyStaff", v); set("bStaff")(v); }} emptyLabel="（外注なし）" /></Field>
+            <Field label="美容支払予定日"><input type="date" style={{ ...S.input, opacity: f.bStaff ? 1 : 0.45 }} disabled={!f.bStaff} value={f.bPlanDate} onChange={setE("bPlanDate")} /></Field>
+            <Field label="美容予定請求額"><input type="number" min="0" style={{ ...S.input, opacity: f.bStaff ? 1 : 0.45 }} disabled={!f.bStaff} value={f.bPlanAmount} onChange={setE("bPlanAmount")} placeholder="円" /></Field>
+            <Field label="美容支払日"><input type="date" style={{ ...S.input, opacity: f.bStaff ? 1 : 0.45 }} disabled={!f.bStaff} value={f.bPaidDate} onChange={setE("bPaidDate")} /></Field>
+          </div>
+          {!f.bStaff && <div style={{ fontSize: "0.75rem", color: "#888" }}>美容担当が選択されていないため、支払予定日・予定請求額・支払日は入力不要です。</div>}
+        </div>
+
+        <div style={S.sectionTitle}>写真（外注する場合のみ担当を選択）</div>
+        <div style={subCard(!!f.pStaff)}>
+          <div style={grid3}>
+            <Field label="写真担当"><Sel value={f.pStaff} onChange={set("pStaff")} options={masters.photoStaff} onAdd={v => { onAddMaster("photoStaff", v); set("pStaff")(v); }} emptyLabel="（外注なし）" /></Field>
+            <Field label="写真支払予定日"><input type="date" style={{ ...S.input, opacity: f.pStaff ? 1 : 0.45 }} disabled={!f.pStaff} value={f.pPlanDate} onChange={setE("pPlanDate")} /></Field>
+            <Field label="写真予定支払額"><input type="number" min="0" style={{ ...S.input, opacity: f.pStaff ? 1 : 0.45 }} disabled={!f.pStaff} value={f.pPlanAmount} onChange={setE("pPlanAmount")} placeholder="円" /></Field>
+            <Field label="写真支払日"><input type="date" style={{ ...S.input, opacity: f.pStaff ? 1 : 0.45 }} disabled={!f.pStaff} value={f.pPaidDate} onChange={setE("pPaidDate")} /></Field>
+          </div>
+          {!f.pStaff && <div style={{ fontSize: "0.75rem", color: "#888" }}>写真担当が選択されていないため、支払予定日・予定支払額・支払日は入力不要です。</div>}
+        </div>
+
+        <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+          <button style={S.btn("#999")} onClick={onCancel}>キャンセル</button>
+          <button style={S.btn(ACCENT)} onClick={trySave}>{isEdit ? "💾 保存する" : "＋ 登録する"}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================
+// 編集履歴モーダル
+// ============================================================
+function HistoryModal({ title, history, onClose }) {
+  const hist = (history || []).slice().reverse();
+  const fmtVal = (v) => v === "" ? "（空欄）" : v;
+  return (
+    <div style={S.overlay} onClick={onClose}>
+      <div style={{ ...S.modal, maxWidth: 640 }} onClick={e => e.stopPropagation()}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+          <div style={{ fontSize: "1rem", fontWeight: 700, color: ACCENT }}>{title}</div>
+          <button style={S.smBtn("#999")} onClick={onClose}>✕ 閉じる</button>
+        </div>
+        {hist.length === 0 && <div style={{ color: "#888", fontSize: "0.85rem" }}>履歴はありません。</div>}
+        {hist.map((h, i) => (
+          <div key={i} style={{ border: "1px solid #e0d8cc", borderRadius: 6, padding: "10px 14px", marginBottom: 10 }}>
+            <div style={{ fontSize: "0.78rem", fontWeight: 700, color: "#555", marginBottom: 6 }}>
+              {new Date(h.at).toLocaleString("ja-JP")}　{h.type === "create" ? <span style={S.chip("#2e6a45", "#fff")}>新規作成</span> : <span style={S.chip(GOLD, INK)}>編集</span>}
+            </div>
+            {h.type !== "create" && (h.changes || []).map((c, j) => (
+              <div key={j} style={{ fontSize: "0.82rem", padding: "2px 0" }}>
+                <span style={{ fontWeight: 700, color: ACCENT }}>{c.label}</span>
+                ：{fmtVal(c.from)} <span style={{ color: GOLD, fontWeight: 700 }}>→</span> {fmtVal(c.to)}
+              </div>
+            ))}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ============================================================
+// 印刷プレビューモーダル
+// ============================================================
+function PrintModal({ html, onClose }) {
+  const iframeRef = useRef(null);
+  return (
+    <div style={S.overlay} onClick={onClose}>
+      <div style={{ background: "#3a352c", borderRadius: 8, padding: 14, maxWidth: "880px", width: "100%", maxHeight: "94vh", display: "flex", flexDirection: "column", gap: 10 }} onClick={e => e.stopPropagation()}>
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: 10 }}>
+          <button style={S.btn(GOLD, INK)} onClick={() => { try { iframeRef.current.contentWindow.print(); } catch (e) { alert("印刷画面を開けませんでした。"); } }}>🖨 印刷 / PDF保存</button>
+          <button style={S.btn("#999")} onClick={onClose}>✕ 閉じる</button>
+        </div>
+        <iframe ref={iframeRef} srcDoc={html} style={{ width: "100%", height: "78vh", background: "#fff", border: "none", borderRadius: 4 }} title="請求依頼書プレビュー" />
+      </div>
+    </div>
+  );
+}
+
+// ============================================================
+// 料金表（金額の修正は履歴に残る）
+// ============================================================
+function PriceEditModal({ initial, plans, onSave, onCancel }) {
+  const [f, setF] = useState({ name: "", category: "美容", plan: "", amount: "", note: "", ...(initial || {}) });
+  const setE = (k) => (e) => setF(prev => ({ ...prev, [k]: e.target.value }));
+  const isEdit = !!(initial && initial.id);
+  const trySave = () => {
+    if (!f.name.trim()) { alert("項目名を入力してください。"); return; }
+    if (f.amount === "" || isNaN(Number(f.amount))) { alert("金額を数字で入力してください。"); return; }
+    onSave({ ...f, name: f.name.trim(), amount: String(f.amount) });
+  };
+  return (
+    <div style={S.overlay} onClick={onCancel}>
+      <div style={{ ...S.modal, maxWidth: 520 }} onClick={e => e.stopPropagation()}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
+          <div style={{ fontSize: "1.05rem", fontWeight: 700, color: ACCENT }}>{isEdit ? "✏️ 料金の修正" : "＋ 料金の追加"}</div>
+          <button style={S.smBtn("#999")} onClick={onCancel}>✕ 閉じる</button>
+        </div>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginBottom: 14 }}>
+          <Field label="項目名" required><input style={S.input} value={f.name} onChange={setE("name")} placeholder="例）洋装ヘアメイク" /></Field>
+          <Field label="区分">
+            <select style={S.input} value={f.category} onChange={setE("category")}>
+              {PRICE_CATEGORIES.map(c => <option key={c}>{c}</option>)}
+            </select>
+          </Field>
+          <Field label="プラン">
+            <input list="price-plan-list" style={S.input} value={f.plan} onChange={setE("plan")} placeholder="例）白無垢プラン" />
+            <datalist id="price-plan-list">
+              {(plans || []).map(p => <option key={p} value={p} />)}
+            </datalist>
+          </Field>
+          <Field label="金額" required><input type="number" min="0" style={S.input} value={f.amount} onChange={setE("amount")} placeholder="円" /></Field>
+          <Field label="備考"><input style={S.input} value={f.note} onChange={setE("note")} placeholder="例）税込 / 2名まで" /></Field>
+        </div>
+        {isEdit && <div style={{ fontSize: "0.75rem", color: "#888", marginBottom: 12 }}>※ 修正内容は自動で履歴に残ります（🕘 履歴ボタンで確認できます）。</div>}
+        <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+          <button style={S.btn("#999")} onClick={onCancel}>キャンセル</button>
+          <button style={S.btn(ACCENT)} onClick={trySave}>{isEdit ? "💾 保存する" : "＋ 追加する"}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function PricePanel({ prices, onNew, onEdit, onHistory, onDelete }) {
+  const [fCat, setFCat] = useState("");
+  const [fPlan, setFPlan] = useState("");
+  const [fText, setFText] = useState("");
+
+  const planOptions = Array.from(new Set(prices.map(p => p.plan).filter(Boolean))).sort((a, b) => a.localeCompare(b, "ja"));
+  const catOrder = (c) => { const i = PRICE_CATEGORIES.indexOf(c); return i === -1 ? 99 : i; };
+  const shown = prices
+    .filter(p => !fCat || p.category === fCat)
+    .filter(p => !fPlan || (p.plan || "") === fPlan)
+    .filter(p => !fText || (p.name + " " + (p.plan || "") + " " + (p.note || "")).toLowerCase().includes(fText.toLowerCase()))
+    .slice()
+    .sort((a, b) => catOrder(a.category) - catOrder(b.category)
+      || String(a.plan || "").localeCompare(String(b.plan || ""), "ja")
+      || String(a.name).localeCompare(String(b.name), "ja"));
+
+  const lastChange = (p) => {
+    const h = p.history || [];
+    return h.length ? h[h.length - 1].at : p.createdAt;
+  };
+
+  // 全項目の履歴をまとめた「最近の変更」（新しい順に10件）
+  const recent = prices
+    .flatMap(p => (p.history || []).map(h => ({ ...h, itemName: p.name })))
+    .sort((a, b) => String(b.at).localeCompare(String(a.at)))
+    .slice(0, 10);
+
+  const catChip = (c) => {
+    const colors = { "美容": ["#f6ebf1", "#a06a8c"], "写真": ["#e8f0f8", "#2d6a9e"], "衣裳": ["#f3efe2", "#8a6d1f"], "その他": ["#eee", "#777"] };
+    const [bg, fg] = colors[c] || colors["その他"];
+    return <span style={S.chip(bg, fg)}>{c || "その他"}</span>;
+  };
+
+  return (
+    <div>
+      <div style={{ ...S.card, display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
+        <Field label="区分で絞り込み">
+          <select style={S.input} value={fCat} onChange={e => setFCat(e.target.value)}>
+            <option value="">すべて</option>
+            {PRICE_CATEGORIES.map(c => <option key={c}>{c}</option>)}
+          </select>
+        </Field>
+        <Field label="プランで絞り込み">
+          <select style={S.input} value={fPlan} onChange={e => setFPlan(e.target.value)}>
+            <option value="">すべて</option>
+            {planOptions.map(p => <option key={p}>{p}</option>)}
+          </select>
+        </Field>
+        <Field label="キーワード検索"><input style={{ ...S.input, minWidth: 180 }} value={fText} onChange={e => setFText(e.target.value)} placeholder="項目名・プラン・備考" /></Field>
+        <button style={{ ...S.btn(GOLD, INK), marginLeft: "auto" }} onClick={onNew}>＋ 料金の追加</button>
+      </div>
+
+      <div style={{ overflowX: "auto", background: "#fff", borderRadius: 6, border: "1px solid #e0d8cc", marginBottom: 16 }}>
+        <table style={{ borderCollapse: "collapse", width: "100%", minWidth: 720 }}>
+          <thead><tr>
+            <th style={{ ...S.th, cursor: "default" }}>区分</th>
+            <th style={{ ...S.th, cursor: "default" }}>プラン</th>
+            <th style={{ ...S.th, cursor: "default" }}>項目名</th>
+            <th style={{ ...S.th, cursor: "default", textAlign: "right" }}>金額</th>
+            <th style={{ ...S.th, cursor: "default" }}>備考</th>
+            <th style={{ ...S.th, cursor: "default" }}>最終更新</th>
+            <th style={{ ...S.th, cursor: "default" }}>操作</th>
+          </tr></thead>
+          <tbody>
+            {shown.length === 0 && (
+              <tr><td colSpan={7} style={{ ...S.td, textAlign: "center", color: "#999", padding: 30 }}>
+                料金が登録されていません。「＋ 料金の追加」から登録してください。
+              </td></tr>
+            )}
+            {shown.map(p => (
+              <tr key={p.id}>
+                <td style={S.td}>{catChip(p.category)}</td>
+                <td style={{ ...S.td, color: p.plan ? INK : "#ccc" }}>{p.plan || "—"}</td>
+                <td style={{ ...S.td, fontWeight: 700 }}>{p.name}</td>
+                <td style={{ ...S.td, textAlign: "right", fontWeight: 700, color: ACCENT, fontSize: "0.95rem" }}>{fmtYen(p.amount)}</td>
+                <td style={{ ...S.td, whiteSpace: "normal" }}>{p.note}</td>
+                <td style={{ ...S.td, fontSize: "0.75rem", color: "#888" }}>{lastChange(p) ? new Date(lastChange(p)).toLocaleDateString("ja-JP") : ""}</td>
+                <td style={S.td}>
+                  <div style={{ display: "flex", gap: 4 }}>
+                    <button style={S.smBtn(ACCENT)} onClick={() => onEdit(p)}>✏️ 修正</button>
+                    <button style={S.smBtn("#6b5b3e")} onClick={() => onHistory(p)}>🕘 履歴</button>
+                    <button style={S.smBtn("#c0392b")} onClick={() => onDelete(p)}>🗑</button>
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {recent.length > 0 && (
+        <div style={S.card}>
+          <div style={S.sectionTitle}>🕘 最近の変更（新しい順に10件）</div>
+          {recent.map((h, i) => (
+            <div key={i} style={{ display: "flex", gap: 10, alignItems: "baseline", padding: "5px 0", borderBottom: "1px solid #f0ece4", fontSize: "0.82rem", flexWrap: "wrap" }}>
+              <span style={{ color: "#888", fontSize: "0.75rem", minWidth: 130 }}>{new Date(h.at).toLocaleString("ja-JP")}</span>
+              <span style={{ fontWeight: 700 }}>{h.itemName}</span>
+              {h.type === "create"
+                ? <span style={S.chip("#2e6a45", "#fff")}>新規追加</span>
+                : (h.changes || []).map((c, j) => (
+                    <span key={j}>{c.label}：{c.from === "" ? "（空欄）" : (c.label === "金額" ? fmtYen(c.from) : c.from)} <span style={{ color: GOLD, fontWeight: 700 }}>→</span> {c.label === "金額" ? fmtYen(c.to) : (c.to === "" ? "（空欄）" : c.to)}</span>
+                  ))}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ============================================================
+// 一覧テーブル
+// ============================================================
+const COLS = [
+  { k: "useDate",     label: "使用日",         val: r => r.useDate, render: r => fmtD(r.useDate) },
+  { k: "store",       label: "店舗",           val: r => r.store },
+  { k: "product",     label: "商品名",         val: r => r.product },
+  { k: "client",      label: "契約者名",       val: r => clientName(r), render: r => clientName(r) },
+  { k: "sales",       label: "営業",           val: r => r.sales },
+  { k: "place",       label: "使用場所",       val: r => r.place },
+  { k: "referral",    label: "紹介口",         val: r => r.referral },
+  { k: "bStaff",      label: "美容担当",       val: r => r.bStaff },
+  { k: "bPlanDate",   label: "美容支払予定",   val: r => r.bPlanDate, render: r => fmtD(r.bPlanDate) },
+  { k: "bPlanAmount", label: "美容予定請求額", val: r => Number(r.bPlanAmount || 0), render: r => fmtYen(r.bPlanAmount), right: true },
+  { k: "bPaidDate",   label: "美容支払日",     val: r => r.bPaidDate, render: r => payCell(r, "b") },
+  { k: "pStaff",      label: "写真担当",       val: r => r.pStaff },
+  { k: "pPlanDate",   label: "写真支払予定",   val: r => r.pPlanDate, render: r => fmtD(r.pPlanDate) },
+  { k: "pPlanAmount", label: "写真予定支払額", val: r => Number(r.pPlanAmount || 0), render: r => fmtYen(r.pPlanAmount), right: true },
+  { k: "pPaidDate",   label: "写真支払日",     val: r => r.pPaidDate, render: r => payCell(r, "p") },
+  { k: "status",      label: "支払状況",       val: r => ({ unpaid: 0, paid: 1, none: 2 })[recStatus(r)], render: r => statusChip(recStatus(r)) },
+];
+
+function payCell(r, k) {
+  if (!r[k + "Staff"]) return <span style={{ color: "#bbb" }}>—</span>;
+  if (r[k + "PaidDate"]) return <span style={{ color: "#2e6a45", fontWeight: 700 }}>✓ {fmtD(r[k + "PaidDate"])}</span>;
+  return <span style={S.chip("#fdecea", "#c0392b")}>未払い</span>;
+}
+function statusChip(st) {
+  if (st === "paid")   return <span style={S.chip("#e3f3e6", "#2e6a45")}>✓ 支払済</span>;
+  if (st === "unpaid") return <span style={S.chip("#c0392b", "#fff")}>未払いあり</span>;
+  return <span style={S.chip("#eee", "#888")}>外注なし</span>;
+}
+
+function ListPanel({ records, masters, onEdit, onHistory, onDelete, onRequest }) {
+  const [sortKey, setSortKey] = useState("useDate");
+  const [sortDir, setSortDir] = useState(-1); // -1=降順 1=昇順
+  const [fFrom, setFFrom] = useState("");   // 使用月 いつから（YYYY-MM）
+  const [fTo, setFTo] = useState("");       // 使用月 いつまで（YYYY-MM）
+  const [fStore, setFStore] = useState("");
+  const [fSales, setFSales] = useState("");
+  const [fStatus, setFStatus] = useState("all");
+  const [fText, setFText] = useState("");
+
+  const clickSort = (k) => {
+    if (sortKey === k) setSortDir(d => -d);
+    else { setSortKey(k); setSortDir(k === "useDate" ? -1 : 1); }
+  };
+
+  const shown = useMemo(() => {
+    let list = records.slice();
+    if (fFrom)   list = list.filter(r => (r.useDate || "").slice(0, 7) >= fFrom);
+    if (fTo)     list = list.filter(r => (r.useDate || "").slice(0, 7) <= fTo);
+    if (fStore)  list = list.filter(r => r.store === fStore);
+    if (fSales)  list = list.filter(r => r.sales === fSales);
+    if (fStatus !== "all") list = list.filter(r => recStatus(r) === fStatus);
+    if (fText) {
+      const q = fText.toLowerCase();
+      list = list.filter(r =>
+        [r.product, r.client1, r.client2, r.place, r.referral, r.bStaff, r.pStaff, r.store, r.sales]
+          .some(v => String(v || "").toLowerCase().includes(q)));
+    }
+    const col = COLS.find(c => c.k === sortKey);
+    if (col) {
+      list.sort((a, b) => {
+        const va = col.val(a), vb = col.val(b);
+        if (typeof va === "number" && typeof vb === "number") return (va - vb) * sortDir;
+        return String(va || "").localeCompare(String(vb || ""), "ja") * sortDir;
+      });
+    }
+    return list;
+  }, [records, sortKey, sortDir, fFrom, fTo, fStore, fSales, fStatus, fText]);
+
+  const unpaidCount = records.filter(r => recStatus(r) === "unpaid").length;
+
+  return (
+    <div>
+      {/* フィルター */}
+      <div style={{ ...S.card, display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
+        <Field label="使用月で絞り込み（いつから〜いつまで）">
+          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <input type="month" style={S.input} value={fFrom} onChange={e => setFFrom(e.target.value)} />
+            <span style={{ color: "#888" }}>〜</span>
+            <input type="month" style={S.input} value={fTo} onChange={e => setFTo(e.target.value)} />
+          </div>
+        </Field>
+        <Field label="店舗">
+          <select style={S.input} value={fStore} onChange={e => setFStore(e.target.value)}>
+            <option value="">すべて</option>{masters.stores.map(o => <option key={o}>{o}</option>)}
+          </select>
+        </Field>
+        <Field label="営業">
+          <select style={S.input} value={fSales} onChange={e => setFSales(e.target.value)}>
+            <option value="">すべて</option>{masters.sales.map(o => <option key={o}>{o}</option>)}
+          </select>
+        </Field>
+        <Field label="支払状況">
+          <select style={S.input} value={fStatus} onChange={e => setFStatus(e.target.value)}>
+            <option value="all">すべて</option>
+            <option value="unpaid">未払いあり</option>
+            <option value="paid">支払済</option>
+            <option value="none">外注なし</option>
+          </select>
+        </Field>
+        <Field label="キーワード検索"><input style={{ ...S.input, minWidth: 180 }} value={fText} onChange={e => setFText(e.target.value)} placeholder="商品名・契約者・担当など" /></Field>
+        <button style={S.smBtn("#999")} onClick={() => { setFFrom(""); setFTo(""); setFStore(""); setFSales(""); setFStatus("all"); setFText(""); }}>絞り込み解除</button>
+        <div style={{ marginLeft: "auto", fontSize: "0.82rem", color: "#555" }}>
+          表示 <b>{shown.length}</b> 件 ／ 全 <b>{records.length}</b> 件
+          {unpaidCount > 0 && <span style={{ marginLeft: 10 }}>{statusChip("unpaid")} <b style={{ color: "#c0392b" }}>{unpaidCount}件</b></span>}
+        </div>
+      </div>
+
+      {/* 凡例 */}
+      <div style={{ display: "flex", gap: 14, marginBottom: 8, fontSize: "0.78rem", color: "#555", alignItems: "center" }}>
+        <span>行の見方：</span>
+        <span><span style={{ display: "inline-block", width: 14, height: 14, background: "#eef7ee", border: "1px solid #bcd9bf", verticalAlign: "middle", marginRight: 4 }}></span>支払完了</span>
+        <span><span style={{ display: "inline-block", width: 14, height: 14, background: "#fdf3f2", border: "1px solid #eec7c2", verticalAlign: "middle", marginRight: 4 }}></span>未払いあり</span>
+        <span>列名クリックで並べ替え（▲▼）</span>
+      </div>
+
+      {/* 一覧テーブル */}
+      <div style={{ overflowX: "auto", background: "#fff", borderRadius: 6, border: "1px solid #e0d8cc" }}>
+        <table style={{ borderCollapse: "collapse", width: "100%", minWidth: 1750 }}>
+          <thead>
+            <tr>
+              {COLS.map(c => (
+                <th key={c.k} style={{ ...S.th, textAlign: c.right ? "right" : "left" }} onClick={() => clickSort(c.k)}>
+                  {c.label}{sortKey === c.k ? (sortDir === 1 ? " ▲" : " ▼") : ""}
+                </th>
+              ))}
+              <th style={{ ...S.th, cursor: "default" }}>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            {shown.length === 0 && (
+              <tr><td colSpan={COLS.length + 1} style={{ ...S.td, textAlign: "center", color: "#999", padding: 30 }}>
+                データがありません。「＋ 新規入力」から登録してください。
+              </td></tr>
+            )}
+            {shown.map(r => {
+              const st = recStatus(r);
+              const bg = st === "paid" ? "#eef7ee" : st === "unpaid" ? "#fdf3f2" : "#fff";
+              return (
+                <tr key={r.id} style={{ background: bg }}>
+                  {COLS.map(c => (
+                    <td key={c.k} style={{ ...S.td, textAlign: c.right ? "right" : "left" }}>
+                      {c.render ? c.render(r) : (c.val(r) || "")}
+                    </td>
+                  ))}
+                  <td style={{ ...S.td }}>
+                    <div style={{ display: "flex", gap: 4 }}>
+                      <button style={S.smBtn(ACCENT)} onClick={() => onEdit(r)}>✏️ 編集</button>
+                      <button style={S.smBtn("#6b5b3e")} onClick={() => onHistory(r)}>🕘 履歴</button>
+                      {(r.bStaff || r.pStaff) && <button style={S.smBtn("#2e6a45")} onClick={() => onRequest(r)}>📄 依頼書</button>}
+                      <button style={S.smBtn("#c0392b")} onClick={() => onDelete(r)}>🗑</button>
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================
+// 請求依頼書 作成パネル
+// ============================================================
+function RequestPanel({ records, masters, onPreview, initKind, initStaff }) {
+  const [kind, setKind] = useState(initKind || "b");            // b=美容 / p=写真
+  const [staff, setStaff] = useState(initStaff || "");
+  const [checked, setChecked] = useState({});                    // id -> true
+  const [issueDate, setIssueDate] = useState(todayStr());
+  const [periodFrom, setPeriodFrom] = useState("");              // 発行期間 いつから（使用日）
+  const [periodTo, setPeriodTo] = useState("");                  // 発行期間 いつまで（使用日）
+  const [note, setNote] = useState("");
+
+  const kindLabel = kind === "b" ? "美容" : "写真";
+  const staffList = kind === "b" ? masters.beautyStaff : masters.photoStaff;
+  // マスターに無い担当名（過去データ等）も選べるように統合
+  const staffOptions = useMemo(() => {
+    const s = new Set(staffList);
+    records.forEach(r => { const v = r[kind + "Staff"]; if (v) s.add(v); });
+    return Array.from(s);
+  }, [staffList, records, kind]);
+
+  const targets = useMemo(() =>
+    records
+      .filter(r => r[kind + "Staff"] === staff && staff)
+      .filter(r => !periodFrom || (r.useDate || "") >= periodFrom)
+      .filter(r => !periodTo || (r.useDate || "") <= periodTo)
+      .sort((a, b) => String(a.useDate || "").localeCompare(String(b.useDate || ""))),
+  [records, kind, staff, periodFrom, periodTo]);
+
+  // 担当・期間を切り替えたら「未払いの案件」を初期チェック
+  useEffect(() => {
+    const next = {};
+    targets.forEach(r => { if (!r[kind + "PaidDate"]) next[r.id] = true; });
+    setChecked(next);
+  }, [staff, kind, periodFrom, periodTo]);
+
+  const selRows = targets.filter(r => checked[r.id]).map(r => ({
+    useDate: r.useDate, product: r.product, client: clientName(r),
+    amount: Number(r[kind + "PlanAmount"] || 0),
+  }));
+  const total = selRows.reduce((s, r) => s + r.amount, 0);
+
+  const make = () => {
+    if (!staff) { alert("担当者を選択してください。"); return; }
+    if (selRows.length === 0) { alert("対象の案件にチェックを入れてください。"); return; }
+    onPreview(buildRequestHTML({ kindLabel, staffName: staff, rows: selRows, company: masters.company, issueDate, periodFrom, periodTo, note }));
+  };
+
+  return (
+    <div>
+      <div style={S.card}>
+        <div style={S.sectionTitle}>📄 請求依頼書の作成</div>
+        <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "flex-end", marginBottom: 6 }}>
+          <Field label="区分">
+            <div style={{ display: "flex", gap: 6 }}>
+              {[["b", "美容"], ["p", "写真"]].map(([v, l]) => (
+                <button key={v} style={{ ...S.btn(kind === v ? ACCENT : "#ddd", kind === v ? "#fff" : "#555"), padding: "7px 22px" }}
+                  onClick={() => { setKind(v); setStaff(""); }}>{l}</button>
+              ))}
+            </div>
+          </Field>
+          <Field label={kindLabel + "担当（宛先）"}>
+            <select style={{ ...S.input, minWidth: 180 }} value={staff} onChange={e => setStaff(e.target.value)}>
+              <option value="">（選択してください）</option>
+              {staffOptions.map(o => <option key={o}>{o}</option>)}
+            </select>
+          </Field>
+          <Field label="発行日"><input type="date" style={S.input} value={issueDate} onChange={e => setIssueDate(e.target.value)} /></Field>
+          <Field label="発行期間（ご使用日 いつから〜いつまで）">
+            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+              <input type="date" style={S.input} value={periodFrom} onChange={e => setPeriodFrom(e.target.value)} />
+              <span style={{ color: "#888" }}>〜</span>
+              <input type="date" style={S.input} value={periodTo} onChange={e => setPeriodTo(e.target.value)} />
+              {(periodFrom || periodTo) && <button style={S.smBtn("#999")} onClick={() => { setPeriodFrom(""); setPeriodTo(""); }}>解除</button>}
+            </div>
+          </Field>
+        </div>
+        <div style={{ fontSize: "0.78rem", color: "#777" }}>
+          担当者を選ぶと、その担当の案件が下に表示されます（未払いの案件に自動でチェックが入ります）。発行期間を指定すると、その期間のご使用日の案件だけに絞り込まれ、依頼書にも期間が印字されます。
+        </div>
+      </div>
+
+      {staff && (
+        <div style={S.card}>
+          <div style={S.sectionTitle}>{staff} さんの案件（{targets.length}件）</div>
+          {targets.length === 0 && <div style={{ color: "#888", fontSize: "0.85rem" }}>この担当の案件はまだありません。</div>}
+          {targets.length > 0 && (
+            <div style={{ overflowX: "auto" }}>
+              <table style={{ borderCollapse: "collapse", width: "100%" }}>
+                <thead><tr>
+                  {["", "ご使用日", "商品名", "ご契約者", "ご請求依頼金額", "支払状況"].map((h, i) =>
+                    <th key={i} style={{ ...S.th, position: "static", textAlign: i === 4 ? "right" : "left" }}>{h}</th>)}
+                </tr></thead>
+                <tbody>
+                  {targets.map(r => (
+                    <tr key={r.id} style={{ background: checked[r.id] ? "#fdfaf4" : "#fff" }}>
+                      <td style={S.td}><input type="checkbox" checked={!!checked[r.id]} onChange={e => setChecked(prev => ({ ...prev, [r.id]: e.target.checked }))} style={{ width: 17, height: 17 }} /></td>
+                      <td style={S.td}>{fmtD(r.useDate)}</td>
+                      <td style={S.td}>{r.product}</td>
+                      <td style={S.td}>{clientName(r)}</td>
+                      <td style={{ ...S.td, textAlign: "right" }}>{fmtYen(r[kind + "PlanAmount"]) || <span style={{ color: "#c0392b", fontSize: "0.75rem" }}>金額未入力</span>}</td>
+                      <td style={S.td}>{r[kind + "PaidDate"] ? <span style={{ color: "#2e6a45", fontWeight: 700 }}>✓ 支払済</span> : <span style={S.chip("#fdecea", "#c0392b")}>未払い</span>}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <div style={{ display: "flex", gap: 14, alignItems: "center", justifyContent: "flex-end", marginTop: 14, flexWrap: "wrap" }}>
+            <Field label="備考（依頼書に印字されます）"><input style={{ ...S.input, minWidth: 280 }} value={note} onChange={e => setNote(e.target.value)} placeholder="例）お振込先を記載のうえご返送ください" /></Field>
+            <div style={{ fontSize: "0.95rem" }}>選択 <b>{selRows.length}</b> 件　合計 <b style={{ color: ACCENT, fontSize: "1.15rem" }}>{fmtYen(total) || "¥0"}</b></div>
+            <button style={S.btn("#2e6a45")} onClick={make}>📄 請求依頼書を作成</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ============================================================
+// 分析（会社別・月別・対象期間での外注依頼額の比較）
+// ============================================================
+const KIND_COLORS = { b: "#a06a8c", p: "#2d6a9e" };  // 美容=薔薇色 / 写真=青
+
+function StackBar({ b, p, max }) {
+  const w = (v) => max > 0 ? (v / max * 100) + "%" : "0%";
+  return (
+    <div style={{ flex: 1, background: "#f0ece4", borderRadius: 3, height: 22, display: "flex", overflow: "hidden", minWidth: 120 }}>
+      {b > 0 && <div style={{ width: w(b), background: KIND_COLORS.b }} title={"美容 " + fmtYen(b)} />}
+      {p > 0 && <div style={{ width: w(p), background: KIND_COLORS.p }} title={"写真 " + fmtYen(p)} />}
+    </div>
+  );
+}
+
+function AnalysisPanel({ records }) {
+  const [from, setFrom] = useState("");   // 対象期間 いつから（YYYY-MM）
+  const [to, setTo] = useState("");       // 対象期間 いつまで（YYYY-MM）
+  const [kind, setKind] = useState("all"); // all / b / p
+
+  // 1案件から美容・写真それぞれの「外注依頼額」を取り出す
+  const entries = useMemo(() => {
+    const out = [];
+    records.forEach(r => {
+      const month = (r.useDate || "").slice(0, 7);
+      if (!month) return;
+      if (from && month < from) return;
+      if (to && month > to) return;
+      ["b", "p"].forEach(k => {
+        if (kind !== "all" && kind !== k) return;
+        if (!r[k + "Staff"]) return;
+        out.push({ company: r[k + "Staff"], month, amount: Number(r[k + "PlanAmount"] || 0), kind: k });
+      });
+    });
+    return out;
+  }, [records, from, to, kind]);
+
+  const totalAll = entries.reduce((s, e) => s + e.amount, 0);
+  const totalB   = entries.filter(e => e.kind === "b").reduce((s, e) => s + e.amount, 0);
+  const totalP   = entries.filter(e => e.kind === "p").reduce((s, e) => s + e.amount, 0);
+
+  // 会社別集計（依頼額の多い順）
+  const companies = useMemo(() => {
+    const map = {};
+    entries.forEach(e => {
+      if (!map[e.company]) map[e.company] = { company: e.company, total: 0, b: 0, p: 0, count: 0 };
+      map[e.company].total += e.amount;
+      map[e.company][e.kind] += e.amount;
+      map[e.company].count += 1;
+    });
+    return Object.values(map).sort((a, b) => b.total - a.total);
+  }, [entries]);
+  const maxCompany = companies.length ? companies[0].total : 0;
+
+  // 月別集計（古い月から順）
+  const months = useMemo(() => {
+    const set = new Set(entries.map(e => e.month));
+    return Array.from(set).sort();
+  }, [entries]);
+  const monthAgg = useMemo(() => {
+    const map = {};
+    months.forEach(m => { map[m] = { total: 0, b: 0, p: 0 }; });
+    entries.forEach(e => { map[e.month].total += e.amount; map[e.month][e.kind] += e.amount; });
+    return map;
+  }, [entries, months]);
+  const maxMonth = months.reduce((mx, m) => Math.max(mx, monthAgg[m].total), 0);
+
+  // 会社×月 マトリクス
+  const cell = (company, month) =>
+    entries.filter(e => e.company === company && e.month === month).reduce((s, e) => s + e.amount, 0);
+
+  const fmtM = (m) => { const p = m.split("-"); return p[0] + "年" + Number(p[1]) + "月"; };
+  const summaryCard = (label, value, color) => (
+    <div style={{ flex: "1 1 150px", background: "#fff", border: "1px solid #e0d8cc", borderRadius: 6, padding: "12px 16px" }}>
+      <div style={{ fontSize: "0.72rem", color: "#777", marginBottom: 4 }}>{label}</div>
+      <div style={{ fontSize: "1.25rem", fontWeight: 700, color: color || ACCENT }}>{value}</div>
+    </div>
+  );
+  const legend = kind === "all" && (
+    <div style={{ display: "flex", gap: 14, fontSize: "0.75rem", color: "#555", alignItems: "center" }}>
+      <span><span style={{ display: "inline-block", width: 12, height: 12, background: KIND_COLORS.b, verticalAlign: "middle", marginRight: 4, borderRadius: 2 }}></span>美容</span>
+      <span><span style={{ display: "inline-block", width: 12, height: 12, background: KIND_COLORS.p, verticalAlign: "middle", marginRight: 4, borderRadius: 2 }}></span>写真</span>
+    </div>
+  );
+
+  return (
+    <div>
+      {/* 対象期間での比較（絞り込み条件） */}
+      <div style={S.card}>
+        <div style={S.sectionTitle}>📊 分析の条件（対象期間での比較）</div>
+        <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "flex-end" }}>
+          <Field label="対象期間（使用月 いつから〜いつまで）">
+            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+              <input type="month" style={S.input} value={from} onChange={e => setFrom(e.target.value)} />
+              <span style={{ color: "#888" }}>〜</span>
+              <input type="month" style={S.input} value={to} onChange={e => setTo(e.target.value)} />
+              {(from || to) && <button style={S.smBtn("#999")} onClick={() => { setFrom(""); setTo(""); }}>解除</button>}
+            </div>
+          </Field>
+          <Field label="区分">
+            <div style={{ display: "flex", gap: 6 }}>
+              {[["all", "すべて"], ["b", "美容のみ"], ["p", "写真のみ"]].map(([v, l]) => (
+                <button key={v} style={{ ...S.btn(kind === v ? ACCENT : "#ddd", kind === v ? "#fff" : "#555"), padding: "7px 16px" }} onClick={() => setKind(v)}>{l}</button>
+              ))}
+            </div>
+          </Field>
+        </div>
+        <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginTop: 14 }}>
+          {summaryCard("外注依頼額 合計" + (from || to ? "（期間内）" : "（全期間）"), fmtYen(totalAll) || "¥0")}
+          {kind !== "p" && summaryCard("うち美容", fmtYen(totalB) || "¥0", KIND_COLORS.b)}
+          {kind !== "b" && summaryCard("うち写真", fmtYen(totalP) || "¥0", KIND_COLORS.p)}
+          {summaryCard("依頼件数", entries.length + " 件", "#555")}
+        </div>
+      </div>
+
+      {/* 会社別比較 */}
+      <div style={S.card}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+          <div style={S.sectionTitle}>🏢 会社別比較（依頼額の多い順）</div>
+          {legend}
+        </div>
+        {companies.length === 0 && <div style={{ color: "#888", fontSize: "0.85rem" }}>対象のデータがありません。</div>}
+        {companies.map((c, i) => (
+          <div key={c.company} style={{ display: "flex", alignItems: "center", gap: 10, padding: "6px 0", borderBottom: "1px solid #f0ece4" }}>
+            <span style={{ width: 26, textAlign: "right", fontSize: "0.78rem", color: "#999" }}>{i + 1}.</span>
+            <span style={{ width: 140, fontSize: "0.88rem", fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{c.company}</span>
+            <StackBar b={c.b} p={c.p} max={maxCompany} />
+            <span style={{ width: 110, textAlign: "right", fontWeight: 700, color: ACCENT }}>{fmtYen(c.total) || "¥0"}</span>
+            <span style={{ width: 50, textAlign: "right", fontSize: "0.75rem", color: "#888" }}>{c.count}件</span>
+          </div>
+        ))}
+      </div>
+
+      {/* 月別比較 */}
+      <div style={S.card}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+          <div style={S.sectionTitle}>📅 月別比較</div>
+          {legend}
+        </div>
+        {months.length === 0 && <div style={{ color: "#888", fontSize: "0.85rem" }}>対象のデータがありません。</div>}
+        {months.map(m => (
+          <div key={m} style={{ display: "flex", alignItems: "center", gap: 10, padding: "6px 0", borderBottom: "1px solid #f0ece4" }}>
+            <span style={{ width: 100, fontSize: "0.85rem", fontWeight: 700 }}>{fmtM(m)}</span>
+            <StackBar b={monthAgg[m].b} p={monthAgg[m].p} max={maxMonth} />
+            <span style={{ width: 110, textAlign: "right", fontWeight: 700, color: ACCENT }}>{fmtYen(monthAgg[m].total) || "¥0"}</span>
+          </div>
+        ))}
+
+        {/* 会社×月の内訳表 */}
+        {companies.length > 0 && months.length > 0 && (
+          <div style={{ overflowX: "auto", marginTop: 16 }}>
+            <table style={{ borderCollapse: "collapse", width: "100%" }}>
+              <thead><tr>
+                <th style={{ ...S.th, position: "static" }}>会社名</th>
+                {months.map(m => <th key={m} style={{ ...S.th, position: "static", textAlign: "right" }}>{fmtM(m)}</th>)}
+                <th style={{ ...S.th, position: "static", textAlign: "right", background: "#1a2f42" }}>合計</th>
+              </tr></thead>
+              <tbody>
+                {companies.map(c => (
+                  <tr key={c.company}>
+                    <td style={{ ...S.td, fontWeight: 700 }}>{c.company}</td>
+                    {months.map(m => {
+                      const v = cell(c.company, m);
+                      return <td key={m} style={{ ...S.td, textAlign: "right", color: v ? INK : "#ccc" }}>{v ? fmtYen(v) : "—"}</td>;
+                    })}
+                    <td style={{ ...S.td, textAlign: "right", fontWeight: 700, color: ACCENT }}>{fmtYen(c.total)}</td>
+                  </tr>
+                ))}
+                <tr style={{ background: "#f5f0eb" }}>
+                  <td style={{ ...S.td, fontWeight: 700 }}>月合計</td>
+                  {months.map(m => <td key={m} style={{ ...S.td, textAlign: "right", fontWeight: 700 }}>{fmtYen(monthAgg[m].total)}</td>)}
+                  <td style={{ ...S.td, textAlign: "right", fontWeight: 700, color: ACCENT }}>{fmtYen(totalAll)}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ============================================================
+// マスター管理
+// ============================================================
+function MasterList({ title, items, onChange }) {
+  const [text, setText] = useState("");
+  const add = () => { const v = text.trim(); if (!v) return; if (items.includes(v)) { alert("すでに登録されています。"); return; } onChange([...items, v]); setText(""); };
+  const move = (i, d) => {
+    const j = i + d; if (j < 0 || j >= items.length) return;
+    const next = items.slice(); [next[i], next[j]] = [next[j], next[i]]; onChange(next);
+  };
+  const rename = (i) => {
+    const v = window.prompt("新しい名前を入力してください", items[i]);
+    if (!v || !v.trim() || v.trim() === items[i]) return;
+    const next = items.slice(); next[i] = v.trim(); onChange(next);
+  };
+  const del = (i) => { if (window.confirm(`「${items[i]}」を削除しますか？\n（登録済みの案件のデータは変わりません）`)) onChange(items.filter((_, x) => x !== i)); };
+  return (
+    <div style={{ ...S.card, flex: "1 1 260px", minWidth: 260 }}>
+      <div style={S.sectionTitle}>{title}</div>
+      <div style={{ display: "flex", gap: 6, marginBottom: 10 }}>
+        <input style={{ ...S.input, flex: 1 }} value={text} onChange={e => setText(e.target.value)} onKeyDown={e => e.key === "Enter" && add()} placeholder="追加する名前" />
+        <button style={S.smBtn(ACCENT)} onClick={add}>＋ 追加</button>
+      </div>
+      {items.length === 0 && <div style={{ color: "#999", fontSize: "0.8rem" }}>未登録です。</div>}
+      {items.map((v, i) => (
+        <div key={v + i} style={{ display: "flex", alignItems: "center", gap: 6, padding: "5px 4px", borderBottom: "1px solid #eee", fontSize: "0.85rem" }}>
+          <span style={{ flex: 1 }}>{v}</span>
+          <button style={S.smBtn("#bbb", "#333")} onClick={() => move(i, -1)}>▲</button>
+          <button style={S.smBtn("#bbb", "#333")} onClick={() => move(i, 1)}>▼</button>
+          <button style={S.smBtn("#6b5b3e")} onClick={() => rename(i)}>✏️</button>
+          <button style={S.smBtn("#c0392b")} onClick={() => del(i)}>🗑</button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function MasterPanel({ masters, setMasters, db, fbStatus }) {
+  const setList = (key) => (list) => setMasters(prev => ({ ...prev, [key]: list }));
+  const setCompany = (k) => (e) => setMasters(prev => ({ ...prev, company: { ...prev.company, [k]: e.target.value } }));
+  const [busy, setBusy] = useState(false);
+
+  const pull = async () => {
+    if (!db) return;
+    setBusy(true);
+    try {
+      const remote = await fbGetMasters(db);
+      if (Object.keys(remote).length === 0) { alert("クラウドにはまだマスターが保存されていません。"); }
+      else {
+        setMasters(prev => ({ ...DEFAULT_MASTERS, ...prev, ...remote }));
+        alert("クラウドから最新のマスターを取得しました。");
+      }
+    } catch (e) { alert("取得に失敗しました：" + e.message); }
+    setBusy(false);
+  };
+  const push = async () => {
+    if (!db) return;
+    if (!window.confirm("現在のマスターをクラウドに保存し、全端末へ反映しますか？")) return;
+    setBusy(true);
+    try { await fbPushMasters(db, masters); alert("クラウドへ反映しました。他の端末では「📥 最新を取得」を押してください。"); }
+    catch (e) { alert("反映に失敗しました：" + e.message); }
+    setBusy(false);
+  };
+
+  return (
+    <div>
+      <div style={{ ...S.card, display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+        <div style={{ fontSize: "0.85rem", color: "#555" }}>
+          マスターの変更はこの端末に自動保存されます。他の端末と共有するにはボタンで同期してください。
+        </div>
+        <div style={{ marginLeft: "auto", display: "flex", gap: 8 }}>
+          <button style={S.btn("#2d6a9e")} disabled={!db || busy} onClick={pull}>📥 最新を取得</button>
+          <button style={S.btn("#2e6a45")} disabled={!db || busy} onClick={push}>📤 全端末へ反映</button>
+        </div>
+        {fbStatus !== "online" && <div style={{ width: "100%", fontSize: "0.78rem", color: "#c0392b" }}>※ 現在クラウドに接続できていないため、同期ボタンは使用できません（この端末内では保存されています）。</div>}
+      </div>
+
+      <div style={S.card}>
+        <div style={S.sectionTitle}>自社情報（請求依頼書に印字されます）</div>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
+          <Field label="会社名"><input style={S.input} value={masters.company.name} onChange={setCompany("name")} /></Field>
+          <Field label="郵便番号"><input style={S.input} value={masters.company.postal} onChange={setCompany("postal")} placeholder="〒000-0000" /></Field>
+          <Field label="住所"><input style={S.input} value={masters.company.address} onChange={setCompany("address")} /></Field>
+          <Field label="TEL"><input style={S.input} value={masters.company.tel} onChange={setCompany("tel")} /></Field>
+          <Field label="FAX"><input style={S.input} value={masters.company.fax} onChange={setCompany("fax")} /></Field>
+          <Field label="メール"><input style={S.input} value={masters.company.email} onChange={setCompany("email")} /></Field>
+        </div>
+      </div>
+
+      <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
+        <MasterList title="店舗名"   items={masters.stores}      onChange={setList("stores")} />
+        <MasterList title="商品名"   items={masters.products}    onChange={setList("products")} />
+        <MasterList title="営業担当" items={masters.sales}       onChange={setList("sales")} />
+        <MasterList title="紹介口"   items={masters.referrals}   onChange={setList("referrals")} />
+        <MasterList title="美容担当" items={masters.beautyStaff} onChange={setList("beautyStaff")} />
+        <MasterList title="写真担当" items={masters.photoStaff}  onChange={setList("photoStaff")} />
+      </div>
+    </div>
+  );
+}
+
+// ============================================================
+// アプリ本体
+// ============================================================
+function App() {
+  const [records, setRecords] = useState(() => loadLS(KEYS.records, []));
+  const [prices, setPrices] = useState(() => loadLS(KEYS.prices, []));
+  const [masters, setMastersRaw] = useState(() => ({ ...DEFAULT_MASTERS, ...loadLS(KEYS.masters, {}) }));
+  const [tab, setTab] = useState("list");           // list / request / analysis / price / master
+  const [editing, setEditing] = useState(null);     // null / {} / record
+  const [priceEdit, setPriceEdit] = useState(null); // null / {} / price item
+  const [hist, setHist] = useState(null);           // null / {title, history}
+  const [printHTML, setPrintHTML] = useState(null);
+  const [reqInit, setReqInit] = useState(null);     // {kind, staff} 一覧の📄ボタンから
+  const [chooser, setChooser] = useState(null);     // 美容/写真の選択待ちレコード
+  const [db, setDb] = useState(null);
+  const [fbStatus, setFbStatus] = useState("connecting"); // connecting / online / offline
+  const fileRef = useRef(null);
+
+  // マスター変更は常にローカル保存
+  const setMasters = (updater) => {
+    setMastersRaw(prev => {
+      const next = typeof updater === "function" ? updater(prev) : updater;
+      persist(KEYS.masters, next);
+      return next;
+    });
+  };
+
+  // Firebase 接続＋案件・料金表のリアルタイム購読
+  useEffect(() => {
+    let unsub = null, unsubP = null;
+    loadFirebase().then(database => {
+      setDb(database);
+      setFbStatus("online");
+      unsub = fbSubscribeRecords(database,
+        list => { setRecords(list); persist(KEYS.records, list); setFbStatus("online"); },
+        () => setFbStatus("offline"));
+      unsubP = fbSubscribePrices(database,
+        list => { setPrices(list); persist(KEYS.prices, list); },
+        () => setFbStatus("offline"));
+    }).catch(() => setFbStatus("offline"));
+    return () => { if (unsub) unsub(); if (unsubP) unsubP(); };
+  }, []);
+
+  // 案件の保存（新規・編集 共通）
+  const saveRecord = (form) => {
+    const now = new Date().toISOString();
+    let rec;
+    if (form.id) {
+      const old = records.find(r => r.id === form.id) || {};
+      const changes = diffRecord(old, form);
+      const history = (old.history || []).slice();
+      if (changes.length) history.push({ at: now, type: "edit", changes });
+      rec = { ...old, ...form, history, updatedAt: now };
+    } else {
+      rec = { ...form, id: genId(), createdAt: now, updatedAt: now, history: [{ at: now, type: "create", changes: [] }] };
+    }
+    const next = [rec, ...records.filter(r => r.id !== rec.id)];
+    setRecords(sortByCreatedDesc(next));
+    persist(KEYS.records, next);
+    if (db) fbSaveRecord(db, rec).catch(e => { console.error(e); setFbStatus("offline"); });
+    setEditing(null);
+  };
+
+  const deleteRecord = (rec) => {
+    if (!window.confirm(`この案件を削除しますか？\n\n使用日：${fmtD(rec.useDate)}\n契約者：${clientName(rec)}\n\n※ 削除すると元に戻せません。`)) return;
+    const next = records.filter(r => r.id !== rec.id);
+    setRecords(next);
+    persist(KEYS.records, next);
+    if (db) fbDeleteRecord(db, rec.id).catch(e => console.error(e));
+  };
+
+  // 料金の保存（新規・修正 共通。修正は差分を履歴に残す）
+  const savePrice = (form) => {
+    const now = new Date().toISOString();
+    let item;
+    if (form.id) {
+      const old = prices.find(p => p.id === form.id) || {};
+      const changes = [];
+      for (const k of Object.keys(PRICE_LABELS)) {
+        const a = String(old[k] ?? ""), b = String(form[k] ?? "");
+        if (a !== b) changes.push({ label: PRICE_LABELS[k], from: a, to: b });
+      }
+      const history = (old.history || []).slice();
+      if (changes.length) history.push({ at: now, type: "edit", changes });
+      item = { ...old, ...form, history, updatedAt: now };
+    } else {
+      item = { ...form, id: genId(), createdAt: now, updatedAt: now, history: [{ at: now, type: "create", changes: [] }] };
+    }
+    const next = [item, ...prices.filter(p => p.id !== item.id)];
+    setPrices(next);
+    persist(KEYS.prices, next);
+    if (db) fbSavePrice(db, item).catch(e => { console.error(e); setFbStatus("offline"); });
+    setPriceEdit(null);
+  };
+
+  const deletePrice = (item) => {
+    if (!window.confirm(`料金「${item.name}」（${fmtYen(item.amount)}）を削除しますか？\n※ 削除すると履歴ごと消え、元に戻せません。`)) return;
+    const next = prices.filter(p => p.id !== item.id);
+    setPrices(next);
+    persist(KEYS.prices, next);
+    if (db) fbDeletePrice(db, item.id).catch(e => console.error(e));
+  };
+
+  const addMaster = (key, value) => {
+    setMasters(prev => prev[key].includes(value) ? prev : { ...prev, [key]: [...prev[key], value] });
+  };
+
+  // 一覧の📄ボタン：美容/写真どちらか選んで依頼書タブへ
+  const openRequest = (rec) => {
+    if (rec.bStaff && rec.pStaff) { setChooser(rec); return; }
+    const kind = rec.bStaff ? "b" : "p";
+    setReqInit({ kind, staff: rec[kind + "Staff"] });
+    setTab("request");
+  };
+
+  // バックアップ / 復元
+  const backup = () => {
+    const blob = new Blob([JSON.stringify({ records, prices, masters, savedAt: new Date().toISOString() }, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "外注依頼リスト_バックアップ_" + todayStr() + ".json";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+  const restore = (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const data = JSON.parse(reader.result);
+        if (!Array.isArray(data.records)) throw new Error("形式が違います");
+        if (!window.confirm(`バックアップから復元しますか？\n案件 ${data.records.length} 件で置き換えます。`)) return;
+        setRecords(data.records);
+        persist(KEYS.records, data.records);
+        if (Array.isArray(data.prices)) { setPrices(data.prices); persist(KEYS.prices, data.prices); }
+        if (data.masters) setMasters({ ...DEFAULT_MASTERS, ...data.masters });
+        if (db) {
+          data.records.forEach(r => fbSaveRecord(db, r).catch(() => {}));
+          if (Array.isArray(data.prices)) data.prices.forEach(p => fbSavePrice(db, p).catch(() => {}));
+        }
+        alert("復元しました。");
+      } catch (err) { alert("読み込めませんでした：" + err.message); }
+    };
+    reader.readAsText(file);
+    e.target.value = "";
+  };
+
+  const fbBadge = fbStatus === "online" ? ["🟢 クラウド同期中", "#2e6a45"]
+                : fbStatus === "connecting" ? ["⏳ 接続中…", "#888"]
+                : ["⚪ ローカル保存のみ", "#888"];
+
+  return (
+    <div style={S.app}>
+      <header style={S.header}>
+        <span style={S.logo}>外注依頼リスト</span>
+        <button style={S.navBtn(tab === "list")}    onClick={() => setTab("list")}>📋 一覧</button>
+        <button style={S.navBtn(tab === "request")} onClick={() => { setReqInit(null); setTab("request"); }}>📄 請求依頼書</button>
+        <button style={S.navBtn(tab === "analysis")} onClick={() => setTab("analysis")}>📊 分析</button>
+        <button style={S.navBtn(tab === "price")}   onClick={() => setTab("price")}>💴 料金表</button>
+        <button style={S.navBtn(tab === "master")}  onClick={() => setTab("master")}>⚙ マスター管理</button>
+        <button style={{ ...S.btn(GOLD, INK), marginLeft: 8 }} onClick={() => setEditing({})}>＋ 新規入力</button>
+        <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 10 }}>
+          <span style={{ fontSize: "0.75rem", color: fbBadge[1] === "#2e6a45" ? "#8fd6a8" : "#bbb" }}>{fbBadge[0]}</span>
+          <button style={S.smBtn("#555")} onClick={backup}>💾 バックアップ</button>
+          <button style={S.smBtn("#555")} onClick={() => fileRef.current.click()}>📂 復元</button>
+          <input ref={fileRef} type="file" accept=".json" style={{ display: "none" }} onChange={restore} />
+          <span style={{ fontSize: "0.68rem", color: "#777" }}>Ver1-004</span>
+        </div>
+      </header>
+
+      <main style={S.main}>
+        {tab === "list" && (
+          <ListPanel records={records} masters={masters}
+            onEdit={r => setEditing(r)}
+            onHistory={r => setHist({ title: "🕘 編集履歴　" + clientName(r) + " 様（" + fmtD(r.useDate) + "）", history: r.history })}
+            onDelete={deleteRecord} onRequest={openRequest} />
+        )}
+        {tab === "request" && (
+          <RequestPanel key={reqInit ? reqInit.kind + reqInit.staff : "fresh"}
+            records={records} masters={masters} onPreview={setPrintHTML}
+            initKind={reqInit && reqInit.kind} initStaff={reqInit && reqInit.staff} />
+        )}
+        {tab === "analysis" && (
+          <AnalysisPanel records={records} />
+        )}
+        {tab === "price" && (
+          <PricePanel prices={prices}
+            onNew={() => setPriceEdit({})}
+            onEdit={p => setPriceEdit(p)}
+            onHistory={p => setHist({ title: "🕘 変更履歴　" + p.name, history: p.history })}
+            onDelete={deletePrice} />
+        )}
+        {tab === "master" && (
+          <MasterPanel masters={masters} setMasters={setMasters} db={db} fbStatus={fbStatus} />
+        )}
+      </main>
+
+      {editing !== null && (
+        <EditPanel initial={editing.id ? editing : null} masters={masters}
+          onSave={saveRecord} onCancel={() => setEditing(null)} onAddMaster={addMaster} />
+      )}
+      {hist && <HistoryModal title={hist.title} history={hist.history} onClose={() => setHist(null)} />}
+      {priceEdit !== null && (
+        <PriceEditModal initial={priceEdit.id ? priceEdit : null}
+          plans={Array.from(new Set(prices.map(p => p.plan).filter(Boolean)))}
+          onSave={savePrice} onCancel={() => setPriceEdit(null)} />
+      )}
+      {printHTML && <PrintModal html={printHTML} onClose={() => setPrintHTML(null)} />}
+
+      {chooser && (
+        <div style={S.overlay} onClick={() => setChooser(null)}>
+          <div style={{ ...S.modal, maxWidth: 420, textAlign: "center" }} onClick={e => e.stopPropagation()}>
+            <div style={{ fontWeight: 700, marginBottom: 16 }}>どちらの請求依頼書を作成しますか？</div>
+            <div style={{ display: "flex", gap: 12, justifyContent: "center" }}>
+              <button style={S.btn(ACCENT)} onClick={() => { setReqInit({ kind: "b", staff: chooser.bStaff }); setChooser(null); setTab("request"); }}>💄 美容（{chooser.bStaff}）</button>
+              <button style={S.btn("#2e6a45")} onClick={() => { setReqInit({ kind: "p", staff: chooser.pStaff }); setChooser(null); setTab("request"); }}>📷 写真（{chooser.pStaff}）</button>
+            </div>
+            <button style={{ ...S.smBtn("#999"), marginTop: 16 }} onClick={() => setChooser(null)}>キャンセル</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(App));
+</script>
+</body>
+</html>
